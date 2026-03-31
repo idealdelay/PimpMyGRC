@@ -18,6 +18,7 @@ from ..Constants import (
     GR_MESSAGE_DOMAIN,
     LINE_SELECT_SENSITIVITY,
 )
+import cairo
 import cairo as _cairo
 
 try:
