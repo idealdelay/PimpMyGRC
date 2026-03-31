@@ -381,34 +381,51 @@ def save_manifest(manifest):
 def validate_theme_file(theme_file, grc_file):
     """
     Validate a theme file is compatible with the installed GRC file.
-    Returns (ok: bool, issues: list[str])
+    Returns (ok: bool, warnings: list[str], fatal: list[str])
     """
-    issues = []
+    warnings = []
+    fatal = []
 
     if not theme_file.is_file():
-        return True, []  # file not in theme, skip
+        return True, [], []  # file not in theme, skip
 
     if not grc_file.is_file():
-        issues.append(f"target {grc_file} does not exist")
-        return False, issues
+        fatal.append(f"target {grc_file} does not exist")
+        return False, warnings, fatal
 
     theme_content = theme_file.read_text()
     grc_content = grc_file.read_text()
 
-    # Check imports match (theme shouldn't remove imports the original has)
+    # Check imports match — removed imports are FATAL (caused Issue #2 crashes)
     orig_imports = set(re.findall(r'^(?:from|import)\s+\S+', grc_content, re.MULTILINE))
     theme_imports = set(re.findall(r'^(?:from|import)\s+\S+', theme_content, re.MULTILINE))
     removed = orig_imports - theme_imports
     for imp in removed:
-        issues.append(f"removes import: {imp}")
+        fatal.append(f"removes import: {imp}")
+
+    # Check class definitions match (same classes must exist)
+    orig_classes = set(re.findall(r'^class\s+(\w+)', grc_content, re.MULTILINE))
+    theme_classes = set(re.findall(r'^class\s+(\w+)', theme_content, re.MULTILINE))
+    missing_classes = orig_classes - theme_classes
+    for cls in missing_classes:
+        fatal.append(f"removes class: {cls}")
+
+    # Check public method signatures match (def name at column 4)
+    orig_methods = set(re.findall(r'^    def (\w+)\(', grc_content, re.MULTILINE))
+    theme_methods = set(re.findall(r'^    def (\w+)\(', theme_content, re.MULTILINE))
+    removed_methods = orig_methods - theme_methods
+    for method in removed_methods:
+        if not method.startswith('_'):  # only check public methods
+            warnings.append(f"removes public method: {method}")
 
     # For colors.py specifically, check all required variables
     if theme_file.name == "colors.py":
         missing = validate_colors_py(theme_file)
         for var in missing:
-            issues.append(f"missing required variable: {var}")
+            fatal.append(f"missing required variable: {var}")
 
-    return len(issues) == 0, issues
+    ok = len(fatal) == 0
+    return ok, warnings, fatal
 
 
 def list_themes():
@@ -499,20 +516,28 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
     # --- PRE-FLIGHT CHECKS ---
     print(f"Pre-flight checks for '{theme_name}' [{mode_label}]...\n")
 
-    all_ok = True
+    has_warnings = False
+    has_fatal = False
     for theme_rel, grc_rel in file_map.items():
         src = theme_dir / theme_rel
         dst = grc_dir / grc_rel
         if not src.is_file():
             continue
 
-        ok, issues = validate_theme_file(src, dst)
-        if ok:
+        ok, warnings, fatal = validate_theme_file(src, dst)
+        if ok and not warnings:
             print(f"  [OK]   {grc_rel}")
+        elif fatal:
+            has_fatal = True
+            print(f"  [FAIL] {grc_rel}")
+            for issue in fatal:
+                print(f"           FATAL: {issue}")
+            for issue in warnings:
+                print(f"           warn: {issue}")
         else:
-            all_ok = False
+            has_warnings = True
             print(f"  [WARN] {grc_rel}")
-            for issue in issues:
+            for issue in warnings:
                 print(f"           {issue}")
 
     # Check CSS colors config exists for main.py injection
@@ -521,16 +546,38 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
     if css_colors and grc_main.is_file():
         print(f"  [OK]   main.py (CSS injection — original preserved)")
     elif not css_colors:
-        all_ok = False
+        has_warnings = True
         print(f"  [WARN] main.py — no css_colors.json for theme '{theme_name}'")
     elif not grc_main.is_file():
-        all_ok = False
-        print(f"  [WARN] main.py — not found at {grc_main}")
+        has_fatal = True
+        print(f"  [FAIL] main.py — not found at {grc_main}")
 
-    if not all_ok:
-        print("\nWarnings detected. Proceeding anyway (issues are non-fatal).\n")
+    if has_fatal:
+        print("\n  FATAL: Incompatible theme files detected.")
+        print("  Your GRC version has imports/classes the theme doesn't provide.")
+        print("  Applying this theme WILL break GRC. Aborting.\n")
+        print("  Try --mode colors for a safer color-only apply.")
+        return False
+
+    if has_warnings:
+        print("\nWarnings detected. Proceeding (issues are non-fatal).\n")
     else:
         print("\nAll checks passed.\n")
+
+    # --- VERIFY BACKUP IS POSSIBLE ---
+    # Ensure we can back up originals before changing anything
+    backup_originals(grc_dir, grc_conf)
+    # Verify backup files exist and are readable
+    for theme_rel, grc_rel in file_map.items():
+        backup_file = BACKUP_DIR / grc_rel
+        grc_file = grc_dir / grc_rel
+        if grc_file.is_file() and not backup_file.is_file():
+            print(f"  FATAL: Failed to back up {grc_rel} — aborting to protect your install.")
+            return False
+    main_backup = BACKUP_DIR / "main.py"
+    if grc_main.is_file() and not main_backup.is_file():
+        print(f"  FATAL: Failed to back up main.py — aborting to protect your install.")
+        return False
 
     # --- RECORD BEFORE STATE ---
     before_hashes = {}
@@ -538,9 +585,6 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
         dst = grc_dir / grc_rel
         if dst.is_file():
             before_hashes[grc_rel] = md5(dst)
-
-    # --- BACKUP ---
-    backup_originals(grc_dir, grc_conf)
 
     # --- APPLY ---
     print(f"Applying theme: {theme_name} [{mode_label}]\n")
