@@ -47,13 +47,14 @@ SHARED_FILES = {
 }
 
 # Theme files mapped: theme-relative-path -> grc-relative-path
+# NOTE: main.py is NOT replaced wholesale — CSS is injected into the user's
+# existing main.py to preserve compatibility across GRC versions.
 THEME_FILES = {
     "gui/canvas/colors.py":      "gui/canvas/colors.py",
     "gui/canvas/block.py":       "gui/canvas/block.py",
     "gui/canvas/connection.py":  "gui/canvas/connection.py",
     "gui/canvas/port.py":        "gui/canvas/port.py",
     "gui/ParamWidgets.py":       "gui/ParamWidgets.py",
-    "main.py":                   "main.py",
 }
 
 # Subset for colors-only mode.
@@ -61,8 +62,14 @@ THEME_FILES = {
 COLORS_ONLY_FILES = {
     "gui/canvas/colors.py": "gui/canvas/colors.py",
     "gui/canvas/block.py":  "gui/canvas/block.py",
-    "main.py":              "main.py",
 }
+
+# Manifest file tracking which files were created vs replaced
+MANIFEST_FILE = BACKUP_DIR / "manifest.json"
+
+# CSS injection markers for main.py patching
+CSS_INJECT_START = "# --- PimpMyGRC CSS injection START (do not edit this block) ---"
+CSS_INJECT_END = "# --- PimpMyGRC CSS injection END ---"
 
 THEME_INFO = {
     "neon-hacker":    "Bright green neon on black — the original",
@@ -209,6 +216,166 @@ def validate_colors_py(filepath):
     return missing
 
 
+def load_css_colors(theme_name):
+    """Load CSS color config for a theme from css_colors.json."""
+    css_file = THEMES_DIR / theme_name / "css_colors.json"
+    if not css_file.is_file():
+        return None
+    return json.loads(css_file.read_text())
+
+
+def build_css_injection(css_colors):
+    """Build the Python code block to inject into main.py for CSS theming."""
+    sel_bg = css_colors.get('selection_bg', '#FF1493')
+    sel_fg = css_colors.get('selection_fg', '#000000')
+    tb_bg = css_colors.get('toolbar_bg', '#142814')
+    tb_fg = css_colors.get('toolbar_fg', '#DDDDDD')
+    tb_border = css_colors.get('toolbar_border', '#00FFFF')
+    tb_hover = css_colors.get('toolbar_hover', '#00FFFF')
+
+    return f'''{CSS_INJECT_START}
+try:
+    from gi.repository import Gtk as _Gtk, Gdk as _Gdk
+    _pimpmygrc_css = b"""
+    entry, textview {{ caret-color: #000000; -gtk-secondary-caret-color: #000000; }}
+    entry selection, entry text selection, textview selection, textview text selection, * selection {{
+        background-color: {sel_bg}; color: {sel_fg};
+    }}
+    entry:focus selection, entry:focus text selection, textview:focus selection, textview:focus text selection {{
+        background-color: {sel_bg}; color: {sel_fg};
+    }}
+    """
+    _pimpmygrc_provider = _Gtk.CssProvider()
+    _pimpmygrc_provider.load_from_data(_pimpmygrc_css)
+    _Gtk.StyleContext.add_provider_for_screen(
+        _Gdk.Screen.get_default(), _pimpmygrc_provider,
+        _Gtk.STYLE_PROVIDER_PRIORITY_USER)
+    import json as _pmgrc_json
+    from pathlib import Path as _pmgrc_Path
+    _pmgrc_fx_path = _pmgrc_Path.home() / ".gnuradio" / "grc_effects.json"
+    _pmgrc_toolbar_on = True
+    if _pmgrc_fx_path.is_file():
+        with open(_pmgrc_fx_path) as _pmgrc_f:
+            _pmgrc_toolbar_on = _pmgrc_json.load(_pmgrc_f).get('toolbar_css', True)
+    if _pmgrc_toolbar_on:
+        _pimpmygrc_toolbar_css = b"""
+        headerbar, .titlebar {{ background-color: {tb_bg}; color: {tb_fg}; border-bottom: 1px solid {tb_border}; }}
+        menubar, menubar > menuitem {{ background-color: {tb_bg}; color: {tb_fg}; }}
+        menubar > menuitem:hover {{ background-color: {tb_hover}; }}
+        menu, .context-menu {{ background-color: {tb_bg}; color: {tb_fg}; border: 1px solid {tb_border}; }}
+        menu menuitem:hover {{ background-color: {tb_hover}; }}
+        toolbar, .toolbar {{ background-color: {tb_bg}; color: {tb_fg}; border-bottom: 1px solid {tb_border}; }}
+        toolbar button {{ color: {tb_fg}; background: transparent; }}
+        toolbar button:hover {{ background-color: {tb_hover}; }}
+        """
+        _pmgrc_tp = _Gtk.CssProvider()
+        _pmgrc_tp.load_from_data(_pimpmygrc_toolbar_css)
+        _Gtk.StyleContext.add_provider_for_screen(
+            _Gdk.Screen.get_default(), _pmgrc_tp,
+            _Gtk.STYLE_PROVIDER_PRIORITY_USER)
+except Exception:
+    pass
+{CSS_INJECT_END}
+'''
+
+
+def inject_css_into_main(grc_main_py, css_colors):
+    """Inject CSS theming block into GRC's main.py.
+
+    Reads the file, strips any previous injection, inserts the new block
+    after gi.require_version lines (before any function defs), writes back.
+    Returns True on success.
+    """
+    content = sudo_read(grc_main_py)
+
+    # Strip any previous injection
+    content = strip_css_from_main(content)
+
+    # Build injection block
+    inject_block = build_css_injection(css_colors)
+
+    # Find injection point: after the last gi.require_version() or 'from gi.repository'
+    # line that occurs before 'def main'
+    lines = content.split('\n')
+    inject_idx = None
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith('gi.require_version') or stripped.startswith('from gi.repository'):
+            inject_idx = i + 1
+        if stripped.startswith('def '):
+            break
+
+    if inject_idx is None:
+        # Fallback: insert after the last top-level import before first def
+        for i, line in enumerate(lines):
+            if line.strip().startswith(('import ', 'from ')):
+                inject_idx = i + 1
+            if line.strip().startswith('def '):
+                break
+
+    if inject_idx is None:
+        inject_idx = 0  # last resort: top of file
+
+    # Insert the block with a blank line before/after
+    lines.insert(inject_idx, '')
+    lines.insert(inject_idx + 1, inject_block)
+    lines.insert(inject_idx + 2, '')
+
+    new_content = '\n'.join(lines)
+
+    # Write back
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as tmp:
+        tmp.write(new_content)
+        tmp_path = tmp.name
+    try:
+        sudo_copy(Path(tmp_path), grc_main_py)
+    finally:
+        os.unlink(tmp_path)
+
+    return True
+
+
+def strip_css_from_main(content):
+    """Remove PimpMyGRC CSS injection block from main.py content string."""
+    pattern = re.compile(
+        r'\n?' + re.escape(CSS_INJECT_START) + r'.*?' + re.escape(CSS_INJECT_END) + r'\n?',
+        re.DOTALL
+    )
+    return pattern.sub('', content)
+
+
+def remove_css_from_main_file(grc_main_py):
+    """Remove CSS injection from GRC's main.py on disk. Returns True if changed."""
+    content = sudo_read(grc_main_py)
+    cleaned = strip_css_from_main(content)
+    if cleaned == content:
+        return False  # nothing to remove
+
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as tmp:
+        tmp.write(cleaned)
+        tmp_path = tmp.name
+    try:
+        sudo_copy(Path(tmp_path), grc_main_py)
+    finally:
+        os.unlink(tmp_path)
+    return True
+
+
+def load_manifest():
+    """Load the install manifest (tracks created vs replaced files)."""
+    if MANIFEST_FILE.is_file():
+        return json.loads(MANIFEST_FILE.read_text())
+    return {"created": [], "replaced": [], "css_injected": False}
+
+
+def save_manifest(manifest):
+    """Save the install manifest."""
+    MANIFEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    MANIFEST_FILE.write_text(json.dumps(manifest, indent=2) + '\n')
+
+
 def validate_theme_file(theme_file, grc_file):
     """
     Validate a theme file is compatible with the installed GRC file.
@@ -256,15 +423,16 @@ def list_themes():
 
 
 def get_current_theme():
-    """Read stored theme name."""
+    """Read stored theme name (first line of state file)."""
     if STATE_FILE.is_file():
-        return STATE_FILE.read_text().strip()
+        return STATE_FILE.read_text().strip().split('\n')[0].strip()
     return None
 
 
 def backup_originals(grc_dir, grc_conf):
     """Back up original GRC files. Creates backup dir on first run,
-    and backs up any newly tracked files on subsequent runs."""
+    and backs up any newly tracked files on subsequent runs.
+    Also builds a manifest tracking which files were created vs replaced."""
     first_run = not BACKUP_DIR.is_dir()
     if first_run:
         print("Backing up original files (first run)...")
@@ -272,7 +440,11 @@ def backup_originals(grc_dir, grc_conf):
 
     checksums = {}
     backed_up_any = False
-    all_files = list(THEME_FILES.values()) + list(SHARED_FILES.values())
+    manifest = load_manifest()
+
+    # Back up main.py (handled via CSS injection, not replacement)
+    # plus all theme files and shared files
+    all_files = list(THEME_FILES.values()) + list(SHARED_FILES.values()) + ["main.py"]
     for rel_path in all_files:
         src = grc_dir / rel_path
         dst = BACKUP_DIR / rel_path
@@ -283,6 +455,14 @@ def backup_originals(grc_dir, grc_conf):
             print(f"  backed up {rel_path}")
             backed_up_any = True
 
+    # Track which shared files are newly created (don't exist in GRC yet)
+    for rel_path in SHARED_FILES.values():
+        src = grc_dir / rel_path
+        if not src.is_file() and rel_path not in manifest["created"]:
+            manifest["created"].append(rel_path)
+        elif src.is_file() and rel_path not in manifest["replaced"]:
+            manifest["replaced"].append(rel_path)
+
     if grc_conf and grc_conf.is_file():
         dst = BACKUP_DIR / "grc.conf"
         if not dst.is_file():
@@ -292,10 +472,11 @@ def backup_originals(grc_dir, grc_conf):
             backed_up_any = True
 
     if checksums:
-        # Append to existing checksums file
         with open(BACKUP_DIR / "checksums.txt", "a") as f:
             for k, v in sorted(checksums.items()):
                 f.write(f"{v}  {k}\n")
+
+    save_manifest(manifest)
 
     if backed_up_any:
         print(f"  saved to {BACKUP_DIR}\n")
@@ -331,6 +512,18 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
             print(f"  [WARN] {grc_rel}")
             for issue in issues:
                 print(f"           {issue}")
+
+    # Check CSS colors config exists for main.py injection
+    css_colors = load_css_colors(theme_name)
+    grc_main = grc_dir / "main.py"
+    if css_colors and grc_main.is_file():
+        print(f"  [OK]   main.py (CSS injection — original preserved)")
+    elif not css_colors:
+        all_ok = False
+        print(f"  [WARN] main.py — no css_colors.json for theme '{theme_name}'")
+    elif not grc_main.is_file():
+        all_ok = False
+        print(f"  [WARN] main.py — not found at {grc_main}")
 
     if not all_ok:
         print("\nWarnings detected. Proceeding anyway (issues are non-fatal).\n")
@@ -390,6 +583,23 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
             print(f"         got:      {dst_hash}")
             failed.append((grc_rel, "checksum mismatch after copy"))
 
+    # --- CSS INJECTION into main.py (instead of replacing it) ---
+    if css_colors and grc_main.is_file():
+        try:
+            before_hash = md5(grc_main)
+            inject_css_into_main(grc_main, css_colors)
+            after_hash = md5(grc_main)
+            print(f"  [OK]   main.py (CSS injected: {before_hash[:8]}.. -> {after_hash[:8]}..)")
+            installed.append("main.py")
+            # Update manifest
+            manifest = load_manifest()
+            manifest["css_injected"] = True
+            save_manifest(manifest)
+        except Exception as e:
+            failed.append(("main.py", f"CSS injection failed: {e}"))
+    elif not css_colors:
+        skipped.append(("main.py", "no css_colors.json — skipped"))
+
     # Install shared patched files (e.g. DrawingArea.py with background image support)
     shared_dir = SCRIPT_DIR / "shared"
     for shared_rel, grc_rel in SHARED_FILES.items():
@@ -438,10 +648,9 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
     print(f"\nPost-apply verification:")
     verify_ok = True
     for grc_rel in installed:
-        if grc_rel == "grc.conf":
+        if grc_rel in ("grc.conf", "main.py"):
             continue
         dst = grc_dir / grc_rel
-        # Find matching source — check theme files, then shared files
         src = None
         for tr, gr in file_map.items():
             if gr == grc_rel:
@@ -458,6 +667,15 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
             print(f"  [PASS] {grc_rel} matches theme file")
         else:
             print(f"  [FAIL] {grc_rel} does NOT match source file!")
+            verify_ok = False
+
+    # Verify main.py has our injection marker
+    if "main.py" in installed:
+        main_content = sudo_read(grc_main)
+        if CSS_INJECT_START in main_content:
+            print(f"  [PASS] main.py contains CSS injection block")
+        else:
+            print(f"  [FAIL] main.py missing CSS injection block!")
             verify_ok = False
 
     # --- SUMMARY ---
@@ -482,7 +700,13 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
 
 
 def restore_originals(grc_dir, grc_conf):
-    """Restore original GRC files from backup."""
+    """Restore original GRC files from backup.
+
+    Strategy:
+      - Files that were REPLACED: copy backup over current
+      - Files that were CREATED (didn't exist before): delete them
+      - main.py: restore from backup (strips CSS injection automatically)
+    """
     if not BACKUP_DIR.is_dir():
         print("No backups found — nothing to restore.")
         return False
@@ -490,7 +714,9 @@ def restore_originals(grc_dir, grc_conf):
     print("Restoring original files...\n")
     restored = []
     failed = []
+    manifest = load_manifest()
 
+    # Restore theme files from backup
     for rel_path in THEME_FILES.values():
         src = BACKUP_DIR / rel_path
         dst = grc_dir / rel_path
@@ -520,14 +746,59 @@ def restore_originals(grc_dir, grc_conf):
             print(f"  [FAIL] {rel_path} — checksum mismatch!")
             failed.append((rel_path, "checksum mismatch"))
 
-    # Restore shared patched files (DrawingArea.py etc.)
+    # Restore main.py from backup (undoes CSS injection)
+    main_backup = BACKUP_DIR / "main.py"
+    grc_main = grc_dir / "main.py"
+    if main_backup.is_file() and grc_main.is_file():
+        before_hash = md5(grc_main)
+        try:
+            sudo_copy(main_backup, grc_main)
+            after_hash = md5(grc_main)
+            backup_hash = md5(main_backup)
+            if after_hash == backup_hash:
+                if before_hash == after_hash:
+                    print(f"  [OK] main.py (was already original)")
+                else:
+                    print(f"  [OK] main.py (restored: {before_hash[:8]}.. -> {after_hash[:8]}..)")
+                restored.append("main.py")
+            else:
+                print(f"  [FAIL] main.py — checksum mismatch!")
+                failed.append(("main.py", "checksum mismatch"))
+        except subprocess.CalledProcessError as e:
+            failed.append(("main.py", str(e)))
+    elif grc_main.is_file() and not main_backup.is_file():
+        # No backup — try stripping injection markers as fallback
+        try:
+            if remove_css_from_main_file(grc_main):
+                print(f"  [OK] main.py (CSS injection stripped — no backup available)")
+                restored.append("main.py")
+            else:
+                print(f"  [OK] main.py (no injection found, no backup)")
+        except Exception as e:
+            failed.append(("main.py", f"CSS strip failed: {e}"))
+
+    # Handle shared files: restore if backup exists, DELETE if they were created
     for rel_path in SHARED_FILES.values():
         backup_file = BACKUP_DIR / rel_path
         dst = grc_dir / rel_path
-        if backup_file.is_file():
+
+        if rel_path in manifest.get("created", []):
+            # File didn't exist before we added it — remove it
+            if dst.is_file():
+                try:
+                    if needs_sudo(dst):
+                        subprocess.run(["sudo", "rm", "-f", str(dst)], check=True)
+                    else:
+                        dst.unlink()
+                    print(f"  [OK] {rel_path} (removed — was added by PimpMyGRC)")
+                    restored.append(rel_path)
+                except (subprocess.CalledProcessError, OSError) as e:
+                    failed.append((rel_path, f"remove failed: {e}"))
+        elif backup_file.is_file():
+            # File existed before — restore from backup
             try:
                 sudo_copy(backup_file, dst)
-                print(f"  [OK] {rel_path} (restored shared patch)")
+                print(f"  [OK] {rel_path} (restored)")
                 restored.append(rel_path)
             except subprocess.CalledProcessError as e:
                 failed.append((rel_path, str(e)))
@@ -554,6 +825,9 @@ def restore_originals(grc_dir, grc_conf):
     print(f"\n  Cleared {cleared} __pycache__/pyc entries")
 
     STATE_FILE.unlink(missing_ok=True)
+
+    # Reset manifest
+    save_manifest({"created": [], "replaced": [], "css_injected": False})
 
     print(f"\n  Restored {len(restored)} files to defaults.")
     if failed:
@@ -651,6 +925,35 @@ def run_check(grc_dir, grc_conf):
 
         print()
 
+    # Check main.py CSS injection status
+    grc_main = grc_dir / "main.py"
+    main_backup = BACKUP_DIR / "main.py"
+    print(f"  main.py (CSS injection):")
+    if grc_main.is_file():
+        main_content = sudo_read(grc_main)
+        has_injection = CSS_INJECT_START in main_content
+        if has_injection and current:
+            print(f"    status:     CSS INJECTED (theme active)")
+        elif has_injection and not current:
+            print(f"    status:     CSS INJECTED (but no theme set — stale?)")
+            has_issues = True
+        elif not has_injection and current:
+            print(f"    status:     NO INJECTION (theme '{current}' set but CSS not injected)")
+            has_issues = True
+        else:
+            print(f"    status:     ORIGINAL (no injection)")
+        if main_backup.is_file():
+            backup_hash = md5(main_backup)
+            # Check if backup looks sane (should NOT contain our markers)
+            backup_content = main_backup.read_text()
+            if CSS_INJECT_START in backup_content:
+                print(f"    WARNING:    backup contains injection markers — backup may be corrupt!")
+                has_issues = True
+    else:
+        print(f"    MISSING — not found at {grc_main}")
+        has_issues = True
+    print()
+
     # Check for stale __pycache__
     pycache_count = 0
     for root, dirs, files in os.walk(grc_dir):
@@ -723,6 +1026,17 @@ def show_diff(theme_name, grc_dir):
             changed = sum(1 for l in lines if l.startswith("+") or l.startswith("-"))
             print(f"--- {grc_rel} ({changed} changed lines) ---")
             print(result.stdout)
+
+    # Show main.py CSS injection preview
+    css_colors = load_css_colors(theme_name)
+    if css_colors:
+        print(f"--- main.py (CSS injection — original file preserved) ---")
+        print(f"    Selection background: {css_colors.get('selection_bg', 'N/A')}")
+        print(f"    Toolbar background:   {css_colors.get('toolbar_bg', 'N/A')}")
+        print(f"    Toolbar text:         {css_colors.get('toolbar_fg', 'N/A')}")
+        print(f"    Toolbar border:       {css_colors.get('toolbar_border', 'N/A')}")
+        print(f"    Toolbar hover:        {css_colors.get('toolbar_hover', 'N/A')}")
+        print()
 
 
 def get_themes_list():
@@ -2131,7 +2445,7 @@ examples:
     p_apply.add_argument("--mode", choices=["full", "colors"],
                          default="full",
                          help="full = replace all files (default), "
-                              "colors = swap colors.py + block.py + main.py (safer)")
+                              "colors = swap colors.py + block.py only (safer)")
 
     p_diff = sub.add_parser("diff", help="Preview changes for a theme")
     p_diff.add_argument("theme", help="Theme name")
