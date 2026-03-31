@@ -49,12 +49,14 @@ SHARED_FILES = {
 # Theme files mapped: theme-relative-path -> grc-relative-path
 # NOTE: main.py is NOT replaced wholesale — CSS is injected into the user's
 # existing main.py to preserve compatibility across GRC versions.
+# NOTE: ParamWidgets.py is NOT replaced — theme CSS is already delivered via
+# DARK_THEME_STYLES in colors.py. Replacing ParamWidgets.py removed features
+# (dtype labels, editor chooser) and broke dark-theme detection on some distros.
 THEME_FILES = {
     "gui/canvas/colors.py":      "gui/canvas/colors.py",
     "gui/canvas/block.py":       "gui/canvas/block.py",
     "gui/canvas/connection.py":  "gui/canvas/connection.py",
     "gui/canvas/port.py":        "gui/canvas/port.py",
-    "gui/ParamWidgets.py":       "gui/ParamWidgets.py",
 }
 
 # Subset for colors-only mode.
@@ -622,20 +624,9 @@ def apply_theme(theme_name, grc_dir, grc_conf, mode="full"):
     if BG_COLOR_PATH.is_file():
         print(f"  [INFO] background color preserved: {BG_COLOR_PATH.read_text().strip()}")
 
-    # Install grc.conf if theme provides one (full mode only)
-    if mode == "full":
-        theme_conf = theme_dir / "config" / "grc.conf"
-        if theme_conf.is_file() and grc_conf:
-            try:
-                sudo_copy(theme_conf, grc_conf)
-                if md5(theme_conf) == md5(grc_conf):
-                    installed.append("grc.conf")
-                    print(f"  [OK]   grc.conf")
-                else:
-                    failed.append(("grc.conf", "checksum mismatch"))
-                    print(f"  [FAIL] grc.conf")
-            except subprocess.CalledProcessError as e:
-                failed.append(("grc.conf", str(e)))
+    # NOTE: grc.conf is intentionally NOT replaced — it contains system block
+    # paths (global_blocks_path) that differ per distro. Replacing it nukes
+    # block discovery and breaks GRC. (See GitHub issue #1)
 
     # --- CLEAR CACHE ---
     cleared = clear_pycache(grc_dir)
