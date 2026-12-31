@@ -318,6 +318,20 @@ def inject_css_into_main(grc_main_py, css_colors):
     if inject_idx is None:
         inject_idx = 0  # last resort: top of file
 
+    # GRC 3.10.12 sets up GTK inside run_gtk(); inject there, at that indentation
+    in_gtk = False
+    for i, line in enumerate(lines):
+        if line.startswith('def '):
+            in_gtk = line.startswith('def run_gtk')
+        elif in_gtk and line.strip().startswith('from gi.repository'):
+            inject_idx = i + 1
+            pad = line[:len(line) - len(line.lstrip())]
+            inject_block = '\n'.join(pad + l if l else l for l in inject_block.split('\n'))
+            break
+
+    # Refuse to write a file that Python cannot parse
+    compile('\n'.join(lines[:inject_idx] + [inject_block] + lines[inject_idx:]), 'main.py', 'exec')
+
     # Insert the block with a blank line before/after
     lines.insert(inject_idx, '')
     lines.insert(inject_idx + 1, inject_block)
@@ -341,7 +355,7 @@ def inject_css_into_main(grc_main_py, css_colors):
 def strip_css_from_main(content):
     """Remove PimpMyGRC CSS injection block from main.py content string."""
     pattern = re.compile(
-        r'\n?' + re.escape(CSS_INJECT_START) + r'.*?' + re.escape(CSS_INJECT_END) + r'\n?',
+        r'\n?[ ]*' + re.escape(CSS_INJECT_START) + r'.*?' + re.escape(CSS_INJECT_END) + r'\n?',
         re.DOTALL
     )
     return pattern.sub('', content)
